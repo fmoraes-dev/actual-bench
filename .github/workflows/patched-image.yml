@@ -1,0 +1,130 @@
+name: Patched image
+
+# Release-branch only (release/<upstream-tag>-fmoraes). Builds the patched fork
+# image on a GitHub-hosted runner and pushes it to ghcr.io. Upstream workflows
+# are removed on this branch; their secrets/deploy jobs must never run here.
+
+on:
+  push:
+    tags:
+      - "v*-fmoraes.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patched-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/fmoraes-dev/actual-bench
+  # Upstream release this branch is based on.
+  BASE_TAG: v1.4.1
+  BASE_SHA: 99f26d063e2f89d4cb7993912d39b39fa86c8445
+
+jobs:
+  # ── Gate: same checks as upstream release.yml (validate-and-test), minus the
+  # package.json-version-equals-tag check (our tag is v<base>-fmoraes.N). ──────
+  gate:
+    name: gate
+    if: ${{ github.ref_type == 'tag' || startsWith(github.ref_name, 'release/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
+
+  # ── Image: full build with docker/Dockerfile.prod, linux/amd64 only ─────────
+  image:
+    name: image
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v="$GITHUB_REF_NAME"; else v="dev-${GITHUB_SHA::7}"; fi
+          echo "VERSION=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.prod
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.VERSION }}
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,mode=max,scope=amd64
+          # Re-runs the runtime apk upgrade (see docker/Dockerfile.prod).
+          build-args: APK_REFRESH=${{ github.run_id }}
+          # Single plain manifest, no attestation index.
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=Actual Bench (patched)
+            org.opencontainers.image.version=${{ steps.version.outputs.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.base.name=${{ github.server_url }}/x-rous/actual-bench/releases/tag/${{ env.BASE_TAG }}
+            io.github.fmoraes-dev.base-tag=${{ env.BASE_TAG }}
+            io.github.fmoraes-dev.base-revision=${{ env.BASE_SHA }}
+
+      - name: Record digest
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Image"
+            echo "- \`${IMAGE}:${VERSION}\`"
+            echo "- digest: \`${DIGEST}\`"
+            echo "- pin: \`${IMAGE}@${DIGEST}\`"
+            echo "- revision: \`${GITHUB_SHA}\` (base ${BASE_TAG} \`${BASE_SHA}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
